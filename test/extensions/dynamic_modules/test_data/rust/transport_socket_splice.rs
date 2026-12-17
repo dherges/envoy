@@ -77,7 +77,10 @@ impl TransportSocketFactoryConfig<EnvoyTransportSocketImpl> for SpliceFactoryCon
     &self,
     _envoy: &mut EnvoyTransportSocketImpl,
   ) -> Box<dyn TransportSocket<EnvoyTransportSocketImpl>> {
-    Box::new(SpliceTransportSocket::new(self.role, self.engine))
+    Box::new(SpliceHooks(RefCell::new(SpliceTransportSocket::new(
+      self.role,
+      self.engine,
+    ))))
   }
 }
 
@@ -96,8 +99,8 @@ struct Direction {
   mode: Mode,
   // Bytes in the pipe.
   pipe_bytes: usize,
-  // Bytes that have arrived in the writer's write buffer, published by the writer on each write and
-  // cleared once the reader passes more bytes through Envoy.
+  // Bytes that have arrived in the writer's write buffer, published by the writer on each write
+  // and cleared once the reader passes more bytes through Envoy.
   bytes_arrived_at_writer: Option<u64>,
   // The reader saw the end of its stream. It reports it to Envoy once the pipe is empty.
   reader_eof: bool,
@@ -192,7 +195,8 @@ fn wake_writer(socket: Option<SocketPtr>) {
 
 struct SpliceTransportSocket {
   role: Role,
-  // When set, the clean boundary hands both fds to the engine splice pump instead of relaying here.
+  // When set, the clean boundary hands both fds to the engine splice pump instead of relaying
+  // here.
   engine: bool,
   // The connection ID an upstream socket is registered under until it closes.
   registered_id: Option<u64>,
@@ -226,8 +230,8 @@ impl SpliceTransportSocket {
   }
 
   // Hands both fds to the engine splice pump once both directions have written out every byte they
-  // read, so no byte waits in an Envoy buffer. The new bytes that triggered this read stay on the fd
-  // for the pump. Returns true once the pump owns both fds.
+  // read, so no byte waits in an Envoy buffer. The new bytes that triggered this read stay on the
+  // fd for the pump. Returns true once the pump owns both fds.
   fn try_engage_engine(&self, envoy: &EnvoyTransportSocketImpl, relay: &mut Relay) -> bool {
     let Some(peer) = relay.peer(self.role) else {
       return false;
@@ -481,13 +485,10 @@ impl Drop for SpliceTransportSocket {
   }
 }
 
-impl TransportSocket<EnvoyTransportSocketImpl> for SpliceTransportSocket {
+// The hooks of the splice socket, run on its state by `SpliceHooks`.
+impl SpliceTransportSocket {
   fn on_set_callbacks(&mut self, envoy: &mut EnvoyTransportSocketImpl) {
     self.register_upstream(envoy);
-  }
-
-  fn on_connected(&mut self, envoy: &mut EnvoyTransportSocketImpl) {
-    envoy.raise_event(ConnectionEvent::Connected);
   }
 
   fn on_do_read(&mut self, envoy: &mut EnvoyTransportSocketImpl) -> IoResult {
@@ -603,6 +604,57 @@ impl TransportSocket<EnvoyTransportSocketImpl> for SpliceTransportSocket {
 
   fn start_secure_transport(&mut self, _envoy: &mut EnvoyTransportSocketImpl) -> bool {
     false
+  }
+}
+
+// The splice socket changes its state in every hook, so the trait's `&self` hooks borrow it for the
+// step. The calls that re-enter a hook are `flush_write_buffer`, `raise_event` and a close, and a
+// step makes none of them, so no step finds the state borrowed. `on_connected` raises the connected
+// event with no borrow held. The calls that a step does make are the I/O calls, `set_is_readable`,
+// `set_is_writable`, `start_splice` and `add_wire_bytes`. None of them calls a hook of this socket
+// before it returns, as read in the host code at the time of this change.
+struct SpliceHooks(RefCell<SpliceTransportSocket>);
+
+impl TransportSocket<EnvoyTransportSocketImpl> for SpliceHooks {
+  fn on_set_callbacks(&self, envoy: &mut EnvoyTransportSocketImpl) {
+    self.0.borrow_mut().on_set_callbacks(envoy)
+  }
+
+  fn on_connected(&self, envoy: &mut EnvoyTransportSocketImpl) {
+    envoy.raise_event(ConnectionEvent::Connected);
+  }
+
+  fn on_do_read(&self, envoy: &mut EnvoyTransportSocketImpl) -> IoResult {
+    self.0.borrow_mut().on_do_read(envoy)
+  }
+
+  fn on_do_write(&self, envoy: &mut EnvoyTransportSocketImpl, end_stream: bool) -> IoResult {
+    self.0.borrow_mut().on_do_write(envoy, end_stream)
+  }
+
+  fn on_close(
+    &self,
+    envoy: &mut EnvoyTransportSocketImpl,
+    event: ConnectionEvent,
+    abort_reset: bool,
+  ) {
+    self.0.borrow_mut().on_close(envoy, event, abort_reset)
+  }
+
+  fn get_protocol(&self, envoy: &mut EnvoyTransportSocketImpl) -> String {
+    self.0.borrow().get_protocol(envoy)
+  }
+
+  fn get_failure_reason(&self, envoy: &mut EnvoyTransportSocketImpl) -> String {
+    self.0.borrow().get_failure_reason(envoy)
+  }
+
+  fn can_flush_close(&self, envoy: &mut EnvoyTransportSocketImpl) -> bool {
+    self.0.borrow().can_flush_close(envoy)
+  }
+
+  fn start_secure_transport(&self, envoy: &mut EnvoyTransportSocketImpl) -> bool {
+    self.0.borrow_mut().start_secure_transport(envoy)
   }
 }
 

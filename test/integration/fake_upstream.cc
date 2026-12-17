@@ -281,6 +281,8 @@ bool waitForWithDispatcherRun(Event::TestTimeSystem& time_system, absl::Mutex& l
                               Event::Dispatcher& client_dispatcher, milliseconds timeout)
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(lock) {
   Event::TestTimeSystem::RealTimeBound bound(timeout);
+  // Measure elapsed I/O time within this wait, excluding gaps between waits on the same stream.
+  Event::GlobalTimeSystem io_time_system;
   while (bound.withinBound()) {
     // Wake up periodically to run the client dispatcher.
     if (time_system.waitFor(lock, absl::Condition(&condition), 5ms * TIMEOUT_FACTOR)) {
@@ -288,6 +290,9 @@ bool waitForWithDispatcherRun(Event::TestTimeSystem& time_system, absl::Mutex& l
     }
 
     // Run the client dispatcher since we may need to process window updates, etc.
+    lock.Unlock();
+    io_time_system.advanceTimeForIo(client_dispatcher);
+    lock.Lock();
     client_dispatcher.run(Event::Dispatcher::RunType::NonBlock);
   }
   return false;
@@ -381,6 +386,32 @@ void FakeStream::startGrpcStream(bool send_headers) {
 void FakeStream::finishGrpcStream(Grpc::Status::GrpcStatus status) {
   encodeTrailers(Http::TestResponseTrailerMapImpl{
       {"grpc-status", std::to_string(static_cast<uint32_t>(status))}});
+}
+
+AssertionResult FakeStream::waitForGrpcFrame(Event::Dispatcher& client_dispatcher,
+                                             milliseconds timeout) {
+  Event::TestTimeSystem::RealTimeBound bound(timeout);
+  absl::MutexLock lock(lock_);
+  while (decoded_grpc_frames_.empty()) {
+    if (body_.length() == 0 &&
+        !waitForWithDispatcherRun(
+            time_system_, lock_,
+            [this]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(lock_) { return body_.length() > 0; },
+            client_dispatcher, bound.timeLeft()) &&
+        body_.length() == 0) {
+      return AssertionFailure() << (grpc_decoder_.hasBufferedData()
+                                        ? "Timed out waiting for end of gRPC message."
+                                        : "Timed out waiting for start of gRPC message.");
+    }
+    // Decode outside absl::Condition because absl::Mutex may evaluate predicates on the unlocking
+    // thread. decode() drains body_ on OkStatus(), so each iteration makes progress.
+    const absl::Status status = grpc_decoder_.decode(body_, decoded_grpc_frames_);
+    if (!status.ok()) {
+      return AssertionFailure() << "Couldn't decode gRPC data frame (" << status.message()
+                                << "): " << body_.toString();
+    }
+  }
+  return AssertionSuccess();
 }
 
 class TestHttp1ServerConnectionImpl : public Http::Http1::ServerConnectionImpl {
